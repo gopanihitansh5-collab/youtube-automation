@@ -1173,30 +1173,46 @@ def main():
         print("YouTube secrets not configured -- video kept in output_long/ only.",
               flush=True)
     else:
+        from src import youtube_publish
         try:
-            from src import youtube_upload
-            url = youtube_upload.upload(
-                final, plan["title"], full_desc, plan["tags"], privacy,
-                hook=plan.get("hook"), comment=plan.get("comment"),
-                episode_id="long:" + topic, ledger_dir="/tmp/youtube-upload-ledger",
-            )
+            package = {
+                "path": final,
+                "title": plan["title"],
+                "description": full_desc,
+                "tags": plan["tags"],
+                "privacy": privacy,
+                "captions": youtube_publish.caption_sidecar("output_long/subs.ass",
+                                                            "output_long/captions.srt"),
+                "captions_expected": True,
+                "thumbnail": thumb_path if os.path.exists(thumb_path) else None,
+                "episode_id": "long:" + topic,
+                "hook": plan.get("hook"),
+                "comment": plan.get("comment"),
+            }
+            result = youtube_publish.publish_or_legacy(package,
+                                                       ledger_dir="/tmp/youtube-upload-ledger")
+            url = result["url"]
             report["youtube_url"] = url
+            report["publish_steps"] = result.get("plan")
             with open("output_long/metadata.json", "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2, ensure_ascii=False)
             print(f"Uploaded: {url}", flush=True)
             clear_stages(topic)
-            # Public playability and publish-stack review are a separate manual gate.
-            report["publication_state"] = "public_media_verified_stack_review_pending"
+            skipped = (result.get("plan") or {}).get("skipped") or []
+            if skipped:
+                print("Publish steps skipped: " + "; ".join(skipped), flush=True)
+            # Only a UI pin and end screens remain; neither may gate a publish.
+            report["publication_state"] = "api_stack_published_pin_and_end_screens_pending"
             with open("output_long/metadata.json", "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2, ensure_ascii=False)
-            print("Public served media verified; publication stack review pending. Not marked done.")
+            print("Published via API; pin and end screens are an optional UI pass.")
             return 1
         except Exception as e:
             # Upload is part of this workflow's promised outcome. Preserve the
             # rendered artifact, but fail the process so Actions cannot report
-            # a false green run when YouTube rejected the upload.
-            print(f"ERROR: upload failed ({e}) -- video in output_long/",
-                  flush=True)
+            # a false green run when the publish was blocked.
+            print(f"PUBLISH BLOCKED: {youtube_publish.one_line_failure(e)} -- "
+                  f"video in output_long/", flush=True)
             return 1
 
     print("Done.", flush=True)

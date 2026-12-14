@@ -260,25 +260,42 @@ def main():
     elif not yt_ready:
         print("YouTube secrets not configured -- video kept in output/ only.")
     else:
+        from src import youtube_publish
         try:
-            from src import youtube_upload
-            url = youtube_upload.upload(final, plan["title"],
-                                        plan["description"], plan["tags"], privacy,
-                                        hook=plan.get("hook"), comment=plan.get("comment"),
-                                        episode_id="short:" + topic, ledger_dir="/tmp/youtube-upload-ledger")
+            package = {
+                "path": final,
+                "title": plan["title"],
+                "description": plan["description"],
+                "tags": plan["tags"],
+                "privacy": privacy,
+                "captions": youtube_publish.caption_sidecar("output/subs.ass", "output/captions.srt"),
+                "captions_expected": True,
+                "thumbnail": thumb_path if os.path.exists(thumb_path) else None,
+                "episode_id": "short:" + topic,
+                "hook": plan.get("hook"),
+                "comment": plan.get("comment"),
+            }
+            result = youtube_publish.publish_or_legacy(package, ledger_dir="/tmp/youtube-upload-ledger")
+            url = result["url"]
             report["youtube_url"] = url
+            report["publish_steps"] = result.get("plan")
             with open("output/metadata.json", "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2, ensure_ascii=False)
             print(f"Uploaded: {url}", flush=True)
-            # Metadata, captions, playlist and a real UI pin are separate gates.
-            report["publication_state"] = "public_media_verified_stack_review_pending"
+            skipped = (result.get("plan") or {}).get("skipped") or []
+            if skipped:
+                print("Publish steps skipped: " + "; ".join(skipped), flush=True)
+            # A real UI pin and end screens are the only remaining gates; they must
+            # never block a publish, so the video is live without them.
+            report["publication_state"] = "api_stack_published_pin_and_end_screens_pending"
             with open("output/metadata.json", "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2, ensure_ascii=False)
-            print("Public served media verified; publication stack review pending. Not marked done.")
+            print("Published via API; pin and end screens are an optional UI pass.")
             return 1
         except Exception as e:
-            print(f"ERROR: upload failed ({e}) -- the rendered video is still "
-                  f"in output/final.mp4 and in the workflow artifact.")
+            print(f"PUBLISH BLOCKED: {youtube_publish.one_line_failure(e)} -- "
+                  f"the rendered video is still in output/final.mp4 and in the workflow artifact.",
+                  flush=True)
             return 1
 
     print("Done.", flush=True)
