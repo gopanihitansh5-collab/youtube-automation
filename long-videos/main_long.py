@@ -952,6 +952,17 @@ def main():
         llm_used += " -> " + final_model
     report["providers"]["script"] = llm_used
 
+    # Bring the plan inside the length lane before anything reviews it. The cap
+    # uses the pacing reviewer's own 150 words/minute rule, so a long plan cannot
+    # reach the gate already over target. The gate itself is not relaxed.
+    from multi_llm_pipeline import cap_plan_to_target
+    plan, _len_before, _len_after, _dropped = cap_plan_to_target(plan)
+    if _dropped:
+        print(f"  plan capped to the length lane: dropped {_dropped} scenes, "
+              f"~{_len_before/60:.1f} min -> ~{_len_after/60:.1f} min", flush=True)
+        report["plan_cap"] = {"seconds_before": _len_before, "seconds_after": _len_after,
+                              "scenes_dropped": _dropped}
+
     # Every generation path, including single-provider and cached plans, needs
     # explicit independent review. Exceptions and missing results fail closed.
     from reviewer_agents import run_all_reviewers

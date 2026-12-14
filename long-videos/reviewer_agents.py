@@ -49,6 +49,37 @@ def _review_data(text, minimum_score):
     return data
 
 
+_STRICT_JSON_HINT = (
+    "\n\nYour previous answer could not be read. Reply with ONLY a JSON object and "
+    'nothing else, in this exact shape: {"pass": true, "score": 0, "issues": [], '
+    '"suggestions": []}. "pass" must be the JSON boolean true or false, not a string, '
+    'and "score" must be a number from 0 to 10.'
+)
+
+
+def _review_with_retry(prompt, minimum_score, attempts=2):
+    """Parse a reviewer answer strictly, retrying once before giving up.
+
+    A free model that returns prose instead of the contract should cost a retry,
+    not a zeroed scoring axis. The returned dict records how many attempts it
+    took, and the failure message says the answer was unreadable rather than
+    pretending the reviewer said no.
+    """
+    last = None
+    for attempt in range(1, attempts + 1):
+        text, model = _call_reviewer(prompt if attempt == 1 else prompt + _STRICT_JSON_HINT)
+        try:
+            data = _review_data(text, minimum_score)
+        except ValueError as exc:
+            last = exc
+            print(f"  [Reviewer] attempt {attempt} unreadable: {exc}", flush=True)
+            continue
+        if attempt > 1:
+            print(f"  [Reviewer] recovered on attempt {attempt} via {model}", flush=True)
+        return {**data, "model": model, "attempts": attempt}
+    raise ValueError(f"reviewer answer unreadable after {attempts} attempts: {last}")
+
+
 def _unavailable_review(reason):
     return {"passed": False, "score": 0, "issues": [str(reason)],
             "model": "none", "available": False}
@@ -389,9 +420,8 @@ def review_visual_feasibility(chapters):
     try:
         if stocks:
             prompt = REVIEW_VISUALS_PROMPT.format(keywords="\n".join(stocks))
-            text, model = _call_reviewer(prompt)
-            data = _review_data(text, 7)
-            results.append({**data, "model": model, "lane": "stock"})
+            data = _review_with_retry(prompt, 7)
+            results.append({**data, "lane": "stock"})
         if diagrams:
             prompt = ("Review executable original schematic specs, NOT stock keywords. "
                       "Each scene must be feasible with a fixed horizontal node/arrow "
@@ -405,9 +435,8 @@ def review_visual_feasibility(chapters):
                       "score (0-10; pass only >=7), hard_to_find (original scene indices "
                       "which are not executable), predicted_coverage (0-100), suggestions. "
                       "SCENES: " + json.dumps(diagrams, ensure_ascii=False))
-            text, model = _call_reviewer(prompt)
-            data = _review_data(text, 7)
-            results.append({**data, "model": model, "lane": "authored_diagram"})
+            data = _review_with_retry(prompt, 7)
+            results.append({**data, "lane": "authored_diagram"})
         return {"passed": all(r["pass"] for r in results),
                 "score": min(r["score"] for r in results),
                 "hard_to_find": [i for r in results for i in r.get("hard_to_find", [])],
