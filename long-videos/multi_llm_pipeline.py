@@ -7,6 +7,7 @@ Stages:
   4. HOOK & RETENTION — OpenRouter → Groq free (hooks, CTA)
   5. FINAL REVIEW    — Gemini search-grounded (fact-check, restructure, quality polish)
 """
+import copy
 import os
 import re
 import json
@@ -516,6 +517,59 @@ def stage5_final_review(plan_dict, topic_context=None):
         raise RuntimeError("Final Gemini review malformed") from e
 
 
+# ─── Length lane ─────────────────────────────────────────────────────
+
+# The pacing reviewer measures narration at 150 words/minute. Capping with the
+# same rule means a plan cannot arrive at the reviewer already over the target,
+# which is what killed run 49337602590: 64 scenes, about 17m40s, against an
+# 8-15 minute lane.
+PACE_WORDS_PER_MINUTE = 150
+TARGET_MAX_SECONDS = 870        # 14.5 minutes, inside the lane with margin
+MIN_SCENES_PER_CHAPTER = 2
+MIN_CHAPTERS = 3
+
+
+def estimate_plan_seconds(plan):
+    """Estimated spoken length of a plan, by the pacing reviewer's own rule."""
+    total = 0.0
+    for chapter in plan.get("chapters") or []:
+        for scene in chapter.get("scenes") or []:
+            narration = scene.get("narration")
+            if isinstance(narration, str) and narration.strip():
+                total += len(narration.split()) * 60 / PACE_WORDS_PER_MINUTE
+    return round(total, 1)
+
+
+def cap_plan_to_target(plan, max_seconds=TARGET_MAX_SECONDS):
+    """Trim trailing scenes until the plan fits the length lane.
+
+    Returns (plan, seconds_before, seconds_after, scenes_dropped). The plan is
+    only copied when something has to go, so a plan already inside the lane is
+    returned untouched.
+    """
+    before = estimate_plan_seconds(plan)
+    if before <= max_seconds:
+        return plan, before, before, 0
+    trimmed = copy.deepcopy(plan)
+    chapters = trimmed.get("chapters") or []
+    dropped = 0
+    while estimate_plan_seconds(trimmed) > max_seconds:
+        candidates = [c for c in chapters
+                      if len(c.get("scenes") or []) > MIN_SCENES_PER_CHAPTER]
+        if candidates:
+            # Take from the longest chapter, so the structure stays even.
+            longest = max(candidates, key=lambda c: len(c.get("scenes") or []))
+            longest["scenes"].pop()
+            dropped += 1
+            continue
+        if len(chapters) > MIN_CHAPTERS:
+            chapters.pop()
+            dropped += 1
+            continue
+        break  # already at the floor; the reviewer decides from here
+    return trimmed, before, estimate_plan_seconds(trimmed), dropped
+
+
 # ─── Reviewer Integration ─────────────────────────────────────────────
 
 def _run_reviewers(title, hook, chapters, stage_label, topic_context=None):
@@ -746,6 +800,11 @@ def run_full_pipeline(topic, trending_context=None):
         polished, m5 = stage5_final_review(raw_plan, trending_context)
         save_stage("stage5", topic, polished, m5)
     models_used.append(m5)
+
+    polished, before_s, after_s, dropped = cap_plan_to_target(polished)
+    if dropped:
+        print(f"  plan capped to the length lane: dropped {dropped} scenes, "
+              f"~{before_s/60:.1f} min -> ~{after_s/60:.1f} min", flush=True)
 
     # Final verification is required, including for cached stages.
     passed, review = _run_reviewers(polished.get("title", title),
