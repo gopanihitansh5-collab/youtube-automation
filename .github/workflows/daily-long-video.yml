@@ -16,7 +16,10 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "0 12 * * *"
+    # 08:15 UTC is 13:45 IST, just after the Gemini free quota resets at midnight
+    # Pacific (13:30 IST). The old 12:00 UTC slot ran four hours into the quota day,
+    # by which time the other lanes had spent the shared key.
+    - cron: "15 8 * * *"
 
 concurrency:
   group: youtube-upload
