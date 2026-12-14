@@ -426,14 +426,14 @@ def plan(package: dict, granted_scopes: set) -> dict:
         "captions": bool(package.get("captions")) and has_full,
         "thumbnail": bool(package.get("thumbnail")),
         "playlist": bool(package.get("playlist")) and has_full,
-        "privacy_flip": has_full and package.get("privacy") == "public",
+        "privacy_flip": has_full and (package.get("privacy") or "public") != "private",
         "skipped": skipped,
         "units_estimate": (
             (COST_CAPTIONS_INSERT if package.get("captions") and has_full else 0)
             + (COST_THUMBNAIL_SET if package.get("thumbnail") else 0)
             + (COST_PLAYLIST_INSERT if package.get("playlist") and has_full else 0)
             + (COST_PLAYLIST_LIST if package.get("playlist") and has_full else 0)
-            + (COST_VIDEOS_UPDATE if has_full and package.get("privacy") == "public" else 0)
+            + (COST_VIDEOS_UPDATE if has_full and (package.get("privacy") or "public") != "private" else 0)
             + COST_VIDEOS_LIST * 4
         ),
     }
@@ -489,6 +489,14 @@ def publish(package: dict, *, dry_run: bool = False, session=None, service=None,
     # token, no runner) uses a receipt file on this machine instead; either way a
     # retry reconciles by episode marker before it inserts anything.
     local_ledger = os.environ.get("YT_PUBLISH_LOCAL_LEDGER") == "1"
+    # The insert still goes through the original client, which reads these three
+    # from the environment. Values that came from a 0600 file are bridged here so
+    # the vault route works without the secret ever being exported by hand.
+    for name, value in (("YT_CLIENT_ID", creds.get("client_id")),
+                        ("YT_CLIENT_SECRET", creds.get("client_secret")),
+                        ("YT_REFRESH_TOKEN", creds.get("refresh_token"))):
+        if value and not os.environ.get(name):
+            os.environ[name] = value
     store_factory = (lambda: None) if local_ledger else None
 
     budget.reserve(inserts=1)

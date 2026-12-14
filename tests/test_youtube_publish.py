@@ -157,6 +157,17 @@ class PlanTests(unittest.TestCase):
                          + yp.COST_PLAYLIST_INSERT + yp.COST_PLAYLIST_LIST
                          + yp.COST_VIDEOS_UPDATE + yp.COST_VIDEOS_LIST * 4)
 
+    def test_unlisted_is_a_flip_not_a_skip(self):
+        steps = yp.plan({"captions": "a.srt", "thumbnail": "t.jpg", "playlist": "PLx",
+                         "privacy": "unlisted"}, {yp.UPLOAD_SCOPE, yp.FULL_SCOPE})
+        self.assertEqual(steps["insert_privacy"], "private")
+        self.assertTrue(steps["privacy_flip"])
+
+    def test_private_needs_no_flip(self):
+        steps = yp.plan({"privacy": "private"}, {yp.UPLOAD_SCOPE, yp.FULL_SCOPE})
+        self.assertEqual(steps["insert_privacy"], "private")
+        self.assertFalse(steps["privacy_flip"])
+
     def test_upload_only_scope_degrades_with_a_named_reason(self):
         steps = yp.plan({"captions": "a.srt", "thumbnail": "t.jpg",
                          "playlist": "PLx", "privacy": "public"},
