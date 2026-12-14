@@ -42,6 +42,7 @@ COST_THUMBNAIL_SET = 50
 COST_PLAYLIST_INSERT = 50
 COST_VIDEOS_UPDATE = 50
 COST_VIDEOS_LIST = 1
+COST_VIDEOS_DELETE = 50
 COST_PLAYLIST_LIST = 1
 
 DAILY_UNITS = 10_000
@@ -106,12 +107,17 @@ def caption_sidecar(ass_path: str, srt_path: str) -> str | None:
     source = Path(ass_path)
     if not source.exists():
         return None
-    srt = ass_to_srt(source.read_text(encoding="utf-8", errors="replace"))
-    if not srt.strip():
+    try:
+        srt = ass_to_srt(source.read_text(encoding="utf-8", errors="replace"))
+        if not srt.strip():
+            return None
+        Path(srt_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(srt_path).write_text(srt, encoding="utf-8")
+        return srt_path
+    except Exception:
+        # A caption sidecar problem must never be why a finished master fails to
+        # upload; the publish just reports captions as skipped.
         return None
-    Path(srt_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(srt_path).write_text(srt, encoding="utf-8")
-    return srt_path
 
 
 # --------------------------------------------------------------------------
@@ -329,7 +335,8 @@ def set_thumbnail(service, video_id: str, thumb_path: str, budget: DailyBudget):
     from googleapiclient.http import MediaFileUpload
 
     budget.reserve(COST_THUMBNAIL_SET)
-    media = MediaFileUpload(thumb_path, mimetype="image/jpeg", resumable=False)
+    mimetype = "image/png" if str(thumb_path).lower().endswith(".png") else "image/jpeg"
+    media = MediaFileUpload(thumb_path, mimetype=mimetype, resumable=False)
     try:
         service.thumbnails().set(videoId=video_id, media_body=media).execute()
     except Exception as exc:
@@ -343,14 +350,21 @@ def resolve_playlist(service, playlist: str, budget: DailyBudget) -> str:
         return ""
     if playlist.startswith(("PL", "UU", "OL")) and len(playlist) > 12:
         return playlist
-    budget.reserve(COST_PLAYLIST_LIST)
-    response = service.playlists().list(part="snippet", mine=True, maxResults=50).execute()
     wanted = playlist.strip().casefold()
-    for item in response.get("items", []):
-        title = item.get("snippet", {}).get("title", "").strip().casefold()
-        if title == wanted:
-            return item["id"]
-    titles = [i.get("snippet", {}).get("title", "") for i in response.get("items", [])]
+    titles = []
+    token = None
+    for _ in range(10):  # the channel carries dozens of playlists; page through them
+        budget.reserve(COST_PLAYLIST_LIST)
+        response = service.playlists().list(part="snippet", mine=True, maxResults=50,
+                                            pageToken=token).execute()
+        for item in response.get("items", []):
+            title = item.get("snippet", {}).get("title", "").strip().casefold()
+            if title == wanted:
+                return item["id"]
+            titles.append(item.get("snippet", {}).get("title", ""))
+        token = response.get("nextPageToken")
+        if not token:
+            break
     raise PublishBlocked("playlist_not_found",
                         f"no playlist titled {playlist!r}; saw {titles[:8]}")
 
@@ -367,6 +381,16 @@ def add_to_playlist(service, video_id: str, playlist_id: str, budget: DailyBudge
             return "already_present"
         raise PublishBlocked("playlist_insert_failed", str(exc)[:200]) from None
     return "added"
+
+
+def delete_video(service, video_id: str, budget: DailyBudget):
+    """Remove a video. Used by the path check, so a test can never be left up."""
+    budget.reserve(COST_VIDEOS_DELETE)
+    try:
+        service.videos().delete(id=video_id).execute()
+    except Exception as exc:
+        raise PublishBlocked("delete_failed", str(exc)[:200]) from None
+    return "deleted"
 
 
 def set_privacy(service, video_id: str, privacy: str, budget: DailyBudget):
@@ -488,8 +512,10 @@ def publish(package: dict, *, dry_run: bool = False, session=None, service=None,
     ledger = Ledger(path, episode, directory, store=None if local_ledger else _durable_store())
     _record(ledger, "insert", ok=True, video_id=video_id, privacy=steps["insert_privacy"])
 
-    wait_for_processing(service, video_id, budget, sleep=sleep)
-    _record(ledger, "processing", ok=True)
+    needs_processed = steps["captions"] or steps["playlist"] or steps["privacy_flip"]
+    if needs_processed:
+        wait_for_processing(service, video_id, budget, sleep=sleep)
+        _record(ledger, "processing", ok=True)
 
     if steps["captions"]:
         result = add_captions(service, video_id, package["captions"],

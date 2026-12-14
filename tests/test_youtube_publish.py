@@ -68,6 +68,12 @@ class _Videos:
             }]}
         return _Exec(run)
 
+    def delete(self, id=None):
+        self.svc.calls.append(("videos.delete", {"id": id}))
+        svc = self.svc
+        svc.deleted = True
+        return _Exec(lambda: None)
+
     def update(self, part=None, body=None):
         self.svc.calls.append(("videos.update", {"part": part, "body": body}))
         svc = self.svc
@@ -293,6 +299,52 @@ class CaptionSidecarTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertIsNone(yp.caption_sidecar(os.path.join(directory, "missing.ass"),
                                                  os.path.join(directory, "out.srt")))
+
+
+class ThumbnailMimeTests(unittest.TestCase):
+    def test_png_thumbnail_is_sent_as_png(self):
+        from unittest import mock as _mock
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "thumb.png")
+            with open(path, "wb") as stream:
+                stream.write(b"\x89PNG\r\n")
+            budget = yp.DailyBudget(directory)
+            captured = {}
+
+            def fake_media(p, mimetype=None, resumable=None):
+                captured["mimetype"] = mimetype
+                return object()
+
+            with _mock.patch.object(yp, "MediaFileUpload", None, create=True):
+                pass
+            import googleapiclient.http as ghttp
+            with _mock.patch.object(ghttp, "MediaFileUpload", fake_media):
+                yp.set_thumbnail(FakeService(), "vid123", path, budget)
+            self.assertEqual(captured["mimetype"], "image/png")
+
+
+class DeleteTests(unittest.TestCase):
+    def test_delete_is_recorded_and_costs_fifty_units(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = FakeService()
+            budget = yp.DailyBudget(directory)
+            self.assertEqual(yp.delete_video(service, "vid123", budget), "deleted")
+            self.assertIn(("videos.delete", {"id": "vid123"}), service.calls)
+            self.assertEqual(budget.data["units"], yp.COST_VIDEOS_DELETE)
+
+
+class VerifyScriptGuardTests(unittest.TestCase):
+    def test_refuses_a_title_that_could_look_like_real_content(self):
+        import subprocess
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        result = subprocess.run(
+            [sys.executable, os.path.join(root, "scripts", "verify_api_publish.py"),
+             "--master", "/tmp/x.mp4", "--ass", "/tmp/x.ass", "--thumbnail", "/tmp/x.jpg",
+             "--playlist", "30s Fix", "--title", "A real episode title"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("refusing", result.stderr)
 
 
 class FailureLineTests(unittest.TestCase):
