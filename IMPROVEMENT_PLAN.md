@@ -18,7 +18,9 @@ repeatedly polishing one file.
 - [ ] Audit external downloads and API calls for timeouts, status checks, and stable URLs.
 - [ ] Document long-form local runs, outputs, resumption behavior, and OAuth scope limits.
 - [ ] Review dependency pins and remove unused imports and dead helpers.
-- [ ] Expand comment-pinning OAuth scope only after explicit user approval.
+- [x] Publish through the Data API end to end: private insert, captions from the render's ASS, thumbnail, playlist, then public (`src/youtube_publish.py`).
+- [ ] Expand the OAuth scope to `youtube.force-ssl` once the user consents; captions, playlist and the privacy flip are skipped until then.
+- [ ] Keep the Studio browser route as a documented fallback only (`PUBLISH_RUNBOOK.md`).
 
 ## Coverage rotation
 

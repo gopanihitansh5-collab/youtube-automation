@@ -42,12 +42,12 @@ def _service(extra_scopes=None):
     return build("youtube", "v3", credentials=creds)
 
 
-def upload(path, title, description, tags, privacy="public", hook=None, comment=None, episode_id=None, ledger_dir=None, verify_readback=True):
+def upload(path, title, description, tags, privacy="public", hook=None, comment=None, episode_id=None, ledger_dir=None, verify_readback=True, store_factory=None):
     youtube = _service()
     if not youtube:
         raise RuntimeError("YouTube secrets not configured")
 
-    store = PrivateGitHubStore()
+    store = store_factory() if store_factory else PrivateGitHubStore()
     ledger = Ledger(path, episode_id or title, ledger_dir or os.environ.get("YT_UPLOAD_LEDGER_DIR", "/tmp/youtube-upload-ledger"), store=store)
     if ledger.data.get("video_id"):
         if verify_readback:
