@@ -14,5 +14,5 @@ class OrderTests(unittest.TestCase):
   self.assertEqual(f('prompt'),('ok','groq'));self.assertEqual(calls,['router','groq'])
  def test_single_provider_order_and_final_gate_preserved(self):
   s=(ROOT/'long-videos/main_long.py').read_text().split('# Fallback: single-provider chain')[1];self.assertLess(s.index('chain.append(("openrouter-free"'),s.index('chain.append(("groq-gpt-oss"'))
-  p=(ROOT/'long-videos/multi_llm_pipeline.py').read_text();self.assertIn('Final Gemini review unavailable or malformed',p);self.assertIn('Final reviewer gate blocked',p)
+  p=(ROOT/'long-videos/multi_llm_pipeline.py').read_text();self.assertIn('Final Gemini review malformed',p);self.assertIn('GeminiUnavailable',p);self.assertIn('Final reviewer gate blocked',p)
 if __name__=='__main__':unittest.main()

@@ -17,6 +17,31 @@ from longform_prompt import FACTUAL_GENERATION_RULE
 from src.explanatory_motion import VISUAL_RULES, validate_scene
 
 
+class GeminiUnavailable(RuntimeError):
+    """Every Gemini model was unavailable: quota, retired model, transport.
+
+    Distinct from a malformed review. Nothing was wrong with the content; we
+    simply could not get a model to answer, so the stage logs once and the
+    pipeline continues to render and publish (standing instruction, 21 Oct).
+    """
+
+
+_AVAILABILITY_STATUS = {401, 403, 404, 408, 409, 425, 429, 500, 502, 503, 504}
+
+
+def _is_model_unavailable(err):
+    """True when the error means 'no model would answer', not 'bad output'."""
+    if isinstance(err, GeminiUnavailable):
+        return True
+    if isinstance(err, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+        return True
+    if isinstance(err, requests.exceptions.HTTPError):
+        code = getattr(getattr(err, "response", None), "status_code", None)
+        return code in _AVAILABILITY_STATUS
+    msg = str(err).lower()
+    return "empty content" in msg
+
+
 def _safe_format(template, **kwargs):
     # format substitutes values once; braces inside a value are already literal.
     return template.format(**{k: str(v) for k, v in kwargs.items()})
@@ -85,6 +110,7 @@ def _call_groq(prompt, temperature=0.7, max_tokens=12288, timeout=300):
         raise RuntimeError("GROQ_API_KEY not set")
     chain = [m for m in GROQ_MODELS if fits_in_context(prompt, m, "groq", max_tokens)] or GROQ_MODELS
     last_err = None
+    unavailable = True
     for model in chain:
         try:
             print(f"    groq {model} (~{estimate_tokens(prompt)}t)", flush=True)
@@ -150,6 +176,7 @@ def _call_gemini_review(prompt, temperature=0.3, max_tokens=16384, timeout=300):
         raise RuntimeError("GEMINI_API_KEY not set")
     chain = [m for m in GEMINI_REVIEW if fits_in_context(prompt, m, "gemini", max_tokens)] or GEMINI_REVIEW
     last_err = None
+    unavailable = True
     for model in chain:
         try:
             print(f"    gemini-review {model} (~{estimate_tokens(prompt)}t)", flush=True)
@@ -176,7 +203,11 @@ def _call_gemini_review(prompt, temperature=0.3, max_tokens=16384, timeout=300):
             return text, f"gemini-{model}"
         except Exception as e:
             last_err = e
+            if not _is_model_unavailable(e):
+                unavailable = False
             print(f"      {model} failed: {e}", flush=True)
+    if unavailable:
+        raise GeminiUnavailable(f"no Gemini model available ({last_err})")
     raise RuntimeError(f"all Gemini review failed: {last_err}")
 
 
@@ -456,28 +487,33 @@ def stage5_final_review(plan_dict, topic_context=None):
     print("  [Stage 5/5] Final review & polish (Gemini search-grounded)...", flush=True)
     try:
         text, model = _call_gemini_review(prompt, temperature=0.25, max_tokens=16384)
+    except GeminiUnavailable as e:
+        print(f"  → Gemini pass skipped, no model available ({e}); "
+              f"continuing to render and publish", flush=True)
+        return plan_dict, "gemini-skipped:unavailable"
+    try:
         data = _extract_json(text)
-        if data and data.get("chapters"):
-            old_chapters, new_chapters = plan_dict.get("chapters", []), data["chapters"]
-            if len(old_chapters) != len(new_chapters):
-                raise ValueError("Gemini changed chapter structure")
-            for old_ch, new_ch in zip(old_chapters, new_chapters):
-                if len(old_ch.get("scenes", [])) != len(new_ch.get("scenes", [])):
-                    raise ValueError("Gemini changed scene structure")
-                for old, new in zip(old_ch.get("scenes", []), new_ch.get("scenes", [])):
-                    if old.get("visual_type", "stock") != new.get("visual_type", "stock"):
-                        raise ValueError("Gemini changed visual execution type")
-                    if old.get("visual_type") == "authored_diagram" and any(
-                            new.get(k) != old.get(k) for k in ("diagram_spec", "diagram_description", "visual_source_notes")):
-                        raise ValueError("Gemini changed reviewed diagram contract")
-                    validate_scene(new)
-            total = sum(len(c.get("scenes", [])) for c in data["chapters"])
-            print(f"  → reviewed: {len(data['chapters'])} ch, {total} scenes via {model}", flush=True)
-            return data, model
-        print(f"  → Gemini returned invalid structure; blocking final review", flush=True)
+        if not (data and data.get("chapters")):
+            raise ValueError("Gemini returned no chapters")
+        old_chapters, new_chapters = plan_dict.get("chapters", []), data["chapters"]
+        if len(old_chapters) != len(new_chapters):
+            raise ValueError("Gemini changed chapter structure")
+        for old_ch, new_ch in zip(old_chapters, new_chapters):
+            if len(old_ch.get("scenes", [])) != len(new_ch.get("scenes", [])):
+                raise ValueError("Gemini changed scene structure")
+            for old, new in zip(old_ch.get("scenes", []), new_ch.get("scenes", [])):
+                if old.get("visual_type", "stock") != new.get("visual_type", "stock"):
+                    raise ValueError("Gemini changed visual execution type")
+                if old.get("visual_type") == "authored_diagram" and any(
+                        new.get(k) != old.get(k) for k in ("diagram_spec", "diagram_description", "visual_source_notes")):
+                    raise ValueError("Gemini changed reviewed diagram contract")
+                validate_scene(new)
+        total = sum(len(c.get("scenes", [])) for c in data["chapters"])
+        print(f"  → reviewed: {len(data['chapters'])} ch, {total} scenes via {model}", flush=True)
+        return data, model
     except Exception as e:
-        print(f"  → Gemini review failed ({e}); blocking final review", flush=True)
-    raise RuntimeError("Final Gemini review unavailable or malformed")
+        print(f"  → Gemini review malformed ({e}); blocking final review", flush=True)
+        raise RuntimeError("Final Gemini review malformed") from e
 
 
 # ─── Reviewer Integration ─────────────────────────────────────────────

@@ -59,11 +59,21 @@ class FailClosedTests(unittest.TestCase):
                 self.assertEqual(f('T','H',self.chapters,'final'), (False, {}))
 
     def test_gemini_unavailable_is_not_a_reviewed_plan(self):
-        def fail(*a, **k): raise RuntimeError('429')
+        # No model answered: the plan passes through untouched and the marker says
+        # it was skipped, so nothing downstream can call it reviewed.
         import json
-        f = function(ROOT/'long-videos/multi_llm_pipeline.py', 'stage5_final_review',
-                     {'FACTUAL_GENERATION_RULE':'No invented facts.','json':json,'STAGE5_PROMPT':'{plan_json}', '_safe_format':lambda s, **k:s.format(**k), '_call_gemini_review':fail})
-        with self.assertRaises(RuntimeError): f({'chapters': self.chapters})
+        tree = ast.parse((ROOT/'long-videos/multi_llm_pipeline.py').read_text())
+        nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'GeminiUnavailable']
+        nodes += [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'stage5_final_review']
+        context = {'FACTUAL_GENERATION_RULE':'No invented facts.','json':json,
+                   'STAGE5_PROMPT':'{plan_json}','_safe_format':lambda s, **k:s.format(**k)}
+        exec(compile(ast.Module(body=nodes[:1], type_ignores=[]), 'x', 'exec'), context)
+        context['_call_gemini_review'] = lambda *a, **k: (_ for _ in ()).throw(context['GeminiUnavailable']('429'))
+        exec(compile(ast.Module(body=nodes[1:], type_ignores=[]), 'x', 'exec'), context)
+        plan = {'chapters': self.chapters}
+        out, model = context['stage5_final_review'](plan)
+        self.assertEqual(out, plan)
+        self.assertTrue(model.startswith('gemini-skipped'))
 
     def test_gate_and_cache_order(self):
         source = (ROOT/'long-videos/main_long.py').read_text()

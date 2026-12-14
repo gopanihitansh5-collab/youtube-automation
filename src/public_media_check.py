@@ -3,12 +3,29 @@ import datetime,json,subprocess,tempfile
 from pathlib import Path
 from src.upload_ledger import UploadConflict
 
+
+class PublicMediaUnverifiable(UploadConflict):
+    """Served video could not be checked because YouTube blocked this IP.
+
+    Distinct from the video failing to play. Nothing here says the upload is
+    broken, so callers can retry later instead of treating it as a bad video.
+    """
+
+
+_BOT_GATE = ('sign in to confirm', "confirm you're not a bot", 'confirm your age',
+             'too many requests', 'http error 429', 'captcha', 'unusual traffic')
+
 def verify(video_id,source_path):
     if not video_id or any(c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-' for c in video_id):
         raise UploadConflict('Invalid video identity; review required')
     def run(args,timeout=180):
         try:return subprocess.run(args,check=True,capture_output=True,timeout=timeout).stdout
-        except Exception:raise UploadConflict('Public served-media verification failed; no new upload allowed') from None
+        except Exception as e:
+            raw=getattr(e,'stderr',b'') or b''
+            low=(raw.decode('utf-8','ignore') if isinstance(raw,bytes) else str(raw)).lower()
+            if any(k in low for k in _BOT_GATE):
+                raise PublicMediaUnverifiable('Public media check inconclusive: YouTube blocked this IP; the video itself was not shown to fail') from None
+            raise UploadConflict('Public served-media verification failed; no new upload allowed') from None
     def duration(path):
         data=json.loads(run(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(path)],30))
         types={s.get('codec_type') for s in data.get('streams',[])}

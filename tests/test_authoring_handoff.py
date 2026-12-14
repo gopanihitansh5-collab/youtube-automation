@@ -35,10 +35,22 @@ class AuthoringTests(unittest.TestCase):
         self.assertIn('TAIL_UNCUT', call.call_args.args[0])
         self.assertIn('VERIFIED SOURCE URL', call.call_args.args[0])
 
-    def test_gemini_failure_remains_failure(self):
-        with mock.patch.object(mlp, '_call_gemini_review', side_effect=RuntimeError('quota')):
-            with self.assertRaisesRegex(RuntimeError, 'Final Gemini review unavailable'):
-                mlp.stage5_final_review({'chapters':[]})
+    def test_gemini_unavailable_skips_the_pass_and_says_so(self):
+        # Standing instruction (21 Oct): when the free Gemini quota is out, publish
+        # without the pass instead of failing the run. The plan comes back unchanged
+        # and the model marker records that it was NOT reviewed.
+        plan = {'chapters': []}
+        with mock.patch.object(mlp, '_call_gemini_review',
+                               side_effect=mlp.GeminiUnavailable('quota')):
+            out, model = mlp.stage5_final_review(plan)
+        self.assertEqual(out, plan)
+        self.assertTrue(model.startswith('gemini-skipped'))
+
+    def test_gemini_malformed_review_still_blocks(self):
+        with mock.patch.object(mlp, '_call_gemini_review',
+                               return_value=('{"not":"a plan"}', 'gemini-x')):
+            with self.assertRaisesRegex(RuntimeError, 'Final Gemini review malformed'):
+                mlp.stage5_final_review({'chapters': []})
 
     def test_fallback_prompt_keeps_context_block(self):
         with mock.patch.object(lp, '_save_memory'), mock.patch.object(lp, '_load_memory', return_value=[]):
