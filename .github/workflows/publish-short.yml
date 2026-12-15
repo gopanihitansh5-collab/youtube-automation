@@ -1,0 +1,214 @@
+name: Publish Short (API)
+
+# Publishes one staged Short through scripts/publish_package.py, with no browser
+# and no YouTube Studio session. Manual dispatch only: a commit must never be
+# enough to put something on the channel.
+#
+# Files are fetched from Drive with the existing service account. That account
+# must be able to read each file, either because it sits in a folder the account
+# can see or because the file was shared with it directly.
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_id:
+        description: Ledger identity for this master, e.g. short:650
+        required: true
+      master_id:
+        description: Drive file id of the master MP4
+        required: true
+      srt_id:
+        description: Drive file id of the caption SRT
+        required: true
+      thumb_id:
+        description: Drive file id of the thumbnail image (jpg or png)
+        required: true
+      title:
+        description: Video title, including the #Shorts suffix
+        required: true
+      description:
+        description: Video description
+        required: true
+      tags:
+        description: Comma-separated tags
+        required: false
+        default: ""
+      playlist:
+        description: Exact playlist title or id (empty skips the playlist step)
+        required: false
+        default: ""
+      privacy:
+        description: Final visibility, set after the caption and thumbnail steps
+        type: choice
+        options: [public, unlisted, private]
+        default: public
+      caption_language:
+        description: Caption language code
+        required: false
+        default: en
+
+permissions:
+  contents: write
+
+# Shares the existing upload queue so two publishes cannot interleave.
+concurrency:
+  group: youtube-upload
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python deps
+        run: |
+          pip install --quiet requests google-auth google-auth-oauthlib \
+            google-api-python-client cryptography
+
+      - name: Fetch the package from Drive
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          MASTER_ID: ${{ inputs.master_id }}
+          SRT_ID: ${{ inputs.srt_id }}
+          THUMB_ID: ${{ inputs.thumb_id }}
+        run: |
+          python3 - <<'PY'
+          import base64, io, json, os, pathlib
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          raw = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
+          try:
+              info = json.loads(raw)
+          except ValueError:
+              info = json.loads(base64.b64decode(raw))
+          creds = service_account.Credentials.from_service_account_info(
+              info, scopes=["https://www.googleapis.com/auth/drive.readonly"])
+          drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+          out = pathlib.Path("/tmp/package")
+          out.mkdir(parents=True, exist_ok=True)
+          for env_name, local_name in (("MASTER_ID", "master.mp4"),
+                                       ("SRT_ID", "captions.srt"),
+                                       ("THUMB_ID", "thumb.img")):
+              file_id = os.environ[env_name]
+              target = out / local_name
+              request = drive.files().get_media(fileId=file_id)
+              with io.FileIO(target, "wb") as handle:
+                  downloader = MediaIoBaseDownload(handle, request, chunksize=8 * 1024 * 1024)
+                  done = False
+                  while not done:
+                      _, done = downloader.next_chunk()
+              print(f"{local_name}: {target.stat().st_size} bytes")
+
+          # Keep the real image type so the publisher sends the right MIME type.
+          thumb = out / "thumb.img"
+          head = thumb.read_bytes()[:8]
+          ext = ".png" if head.startswith(b"\x89PNG") else ".jpg"
+          thumb.rename(out / ("thumb" + ext))
+          print("thumbnail type:", ext)
+          PY
+
+      - name: Assemble package.json
+        env:
+          EPISODE_ID: ${{ inputs.episode_id }}
+          TITLE: ${{ inputs.title }}
+          DESCRIPTION: ${{ inputs.description }}
+          TAGS: ${{ inputs.tags }}
+          PLAYLIST: ${{ inputs.playlist }}
+          PRIVACY: ${{ inputs.privacy }}
+          CAPTION_LANGUAGE: ${{ inputs.caption_language }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          package = {
+              "path": "/tmp/package/master.mp4",
+              "title": os.environ["TITLE"],
+              "description": os.environ["DESCRIPTION"],
+              "tags": [t.strip() for t in os.environ.get("TAGS", "").split(",") if t.strip()],
+              "privacy": os.environ["PRIVACY"],
+              "captions": "/tmp/package/captions.srt",
+              "caption_language": os.environ.get("CAPTION_LANGUAGE") or "en",
+              "caption_name": "English",
+              "thumbnail": glob.glob("/tmp/package/thumb.*")[0],
+              "playlist": os.environ.get("PLAYLIST", "").strip(),
+              "episode_id": os.environ["EPISODE_ID"],
+          }
+          with open("/tmp/package/package.json", "w", encoding="utf-8") as handle:
+              json.dump(package, handle)
+          # Title and description are never printed: they stay out of the logs.
+          print("package assembled for", package["episode_id"],
+                "| playlist:", package["playlist"] or "(none)",
+                "| privacy:", package["privacy"],
+                "| tags:", len(package["tags"]))
+          PY
+
+      - name: Publish
+        env:
+          EPISODE_ID: ${{ inputs.episode_id }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          UPLOAD_LEDGER_KEY: ${{ secrets.UPLOAD_LEDGER_KEY }}
+          UPLOAD_LEDGER_GITHUB_TOKEN: ${{ github.token }}
+          UPLOAD_LEDGER_REPO: ${{ github.repository }}
+          UPLOAD_LEDGER_BRANCH: private-upload-state
+          YT_UPLOAD_LEDGER_DIR: /tmp/youtube-upload-ledger
+        run: |
+          set +e
+          python scripts/publish_package.py /tmp/package/package.json > /tmp/publish-result.json
+          status=$?
+          cat /tmp/publish-result.json
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          try:
+              data = json.load(open("/tmp/publish-result.json"))
+          except Exception:
+              data = {}
+          print("### Publish result")
+          print(f"- episode: {os.environ.get('EPISODE_ID', '')}")
+          print(f"- url: {data.get('url') or '(none)'}")
+          print(f"- steps: {json.dumps(data.get('plan', {}))}")
+          PY
+          exit $status
+
+      - name: Write result file
+        if: always()
+        env:
+          EPISODE_ID: ${{ inputs.episode_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          out = {"episode": os.environ.get("EPISODE_ID", ""), "url": None, "ok": False}
+          try:
+              data = json.load(open("/tmp/publish-result.json"))
+              out["url"] = data.get("url")
+              out["ok"] = bool(data.get("url"))
+              out["steps"] = data.get("plan")
+          except Exception:
+              pass
+          failure = "/tmp/youtube-upload-ledger/last-failure.json"
+          if os.path.exists(failure):
+              try:
+                  out["reason"] = json.load(open(failure)).get("reason")
+              except Exception:
+                  pass
+          with open("/tmp/publish-result-summary.json", "w", encoding="utf-8") as handle:
+              json.dump(out, handle, indent=2)
+          print(json.dumps(out))
+          PY
+
+      - name: Attach result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-result
+          path: /tmp/publish-result-summary.json
+          retention-days: 14
