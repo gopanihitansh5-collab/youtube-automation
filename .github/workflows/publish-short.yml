@@ -93,6 +93,8 @@ jobs:
               info, scopes=["https://www.googleapis.com/auth/drive.readonly"])
           drive = build("drive", "v3", credentials=creds, cache_discovery=False)
 
+          from googleapiclient.errors import HttpError
+
           out = pathlib.Path("/tmp/package")
           out.mkdir(parents=True, exist_ok=True)
           for env_name, local_name in (("MASTER_ID", "master.mp4"),
@@ -101,11 +103,27 @@ jobs:
               file_id = os.environ[env_name]
               target = out / local_name
               request = drive.files().get_media(fileId=file_id)
-              with io.FileIO(target, "wb") as handle:
-                  downloader = MediaIoBaseDownload(handle, request, chunksize=8 * 1024 * 1024)
-                  done = False
-                  while not done:
-                      _, done = downloader.next_chunk()
+              try:
+                  with io.FileIO(target, "wb") as handle:
+                      downloader = MediaIoBaseDownload(handle, request, chunksize=8 * 1024 * 1024)
+                      done = False
+                      while not done:
+                          _, done = downloader.next_chunk()
+              except HttpError as exc:
+                  # Two causes account for almost every failure here, and they need
+                  # different fixes, so name them instead of dumping a stack trace.
+                  body = (exc.content or b"").decode("utf-8", "ignore")
+                  if "accessNotConfigured" in body or "has not been used in project" in body:
+                      raise SystemExit(
+                          f"DRIVE API DISABLED: the Drive API is not enabled on the service "
+                          f"account's Cloud project. Enable 'Google Drive API' for that project, "
+                          f"then re-run. File: {file_id}")
+                  if exc.resp.status in (403, 404):
+                      raise SystemExit(
+                          f"NO ACCESS: the service account cannot read {file_id}. Share the file "
+                          f"(or its folder) with the service account as Viewer. "
+                          f"Status {exc.resp.status}")
+                  raise
               print(f"{local_name}: {target.stat().st_size} bytes")
 
           # Keep the real image type so the publisher sends the right MIME type.
